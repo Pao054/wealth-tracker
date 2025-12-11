@@ -6,8 +6,20 @@ import {
   Download, 
   Landmark,
   ArrowRightLeft,
-  PieChart as PieChartIcon 
+  PieChart as PieChartIcon,
+  Loader2,
+  Cloud
 } from 'lucide-react';
+import { initializeApp } from "firebase/app";
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "firebase/auth";
+import { getFirestore, collection, addDoc, deleteDoc, doc, onSnapshot } from "firebase/firestore";
+
+// --- Firebase Initialization ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
 // --- Components ---
 
@@ -17,8 +29,8 @@ const Card = ({ children, className = "" }) => (
   </div>
 );
 
-const Button = ({ children, onClick, variant = "primary", className = "", icon: Icon }) => {
-  const baseStyle = "flex items-center justify-center px-4 py-2 rounded-lg font-medium transition-all duration-200";
+const Button = ({ children, onClick, variant = "primary", className = "", icon: Icon, disabled = false }) => {
+  const baseStyle = "flex items-center justify-center px-4 py-2 rounded-lg font-medium transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed";
   const variants = {
     primary: "bg-blue-600 text-white hover:bg-blue-700 active:bg-blue-800",
     success: "bg-emerald-500 text-white hover:bg-emerald-600 active:bg-emerald-700",
@@ -28,7 +40,7 @@ const Button = ({ children, onClick, variant = "primary", className = "", icon: 
   };
 
   return (
-    <button onClick={onClick} className={`${baseStyle} ${variants[variant]} ${className}`}>
+    <button onClick={onClick} disabled={disabled} className={`${baseStyle} ${variants[variant]} ${className}`}>
       {Icon && <Icon size={18} className="mr-2" />}
       {children}
     </button>
@@ -61,7 +73,6 @@ const SimplePieChart = ({ data, emptyMessage = "ไม่มีข้อมู�
     cumulativePercent += slicePercent;
     const endPercent = cumulativePercent;
 
-    // Handle single slice case (100%)
     if (slicePercent >= 0.999) {
       return (
         <circle key={index} cx="0" cy="0" r="1" fill={slice.color} />
@@ -83,12 +94,10 @@ const SimplePieChart = ({ data, emptyMessage = "ไม่มีข้อมู�
 
   return (
     <div className="flex flex-col items-center justify-center gap-6">
-      {/* Chart */}
       <div className="relative w-40 h-40 flex-shrink-0">
         <svg viewBox="-1 -1 2 2" className="w-full h-full transform -rotate-90">
           {slices}
         </svg>
-        {/* Hollow center for Donut Chart look */}
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
           <div className="w-20 h-20 bg-white rounded-full flex items-center justify-center shadow-inner">
              <span className="font-bold text-slate-400 text-xs">Total</span>
@@ -96,7 +105,6 @@ const SimplePieChart = ({ data, emptyMessage = "ไม่มีข้อมู�
         </div>
       </div>
 
-      {/* Legend */}
       <div className="w-full">
         <div className="space-y-2">
           {data.map((item, index) => (
@@ -125,7 +133,9 @@ const SimplePieChart = ({ data, emptyMessage = "ไม่มีข้อมู�
 
 export default function App() {
   // --- State Management ---
-  const [activeTab, setActiveTab] = useState('transactions'); // Default to transactions to see the chart immediately
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState('transactions');
   const [transactions, setTransactions] = useState([]);
   const [assets, setAssets] = useState([]);
   const [liabilities, setLiabilities] = useState([]);
@@ -134,22 +144,56 @@ export default function App() {
   const [txForm, setTxForm] = useState({ type: 'expense', date: new Date().toISOString().split('T')[0], amount: '', category: '', note: '' });
   const [assetForm, setAssetForm] = useState({ type: 'asset', name: '', amount: '', category: 'cash' });
 
-  // --- Load/Save Data ---
+  // --- 1. Auth & Initialization ---
   useEffect(() => {
-    const savedTx = localStorage.getItem('finance_transactions');
-    const savedAssets = localStorage.getItem('finance_assets');
-    const savedLiabilities = localStorage.getItem('finance_liabilities');
-
-    if (savedTx) setTransactions(JSON.parse(savedTx));
-    if (savedAssets) setAssets(JSON.parse(savedAssets));
-    if (savedLiabilities) setLiabilities(JSON.parse(savedLiabilities));
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if (u) setLoading(false);
+    });
+    return () => unsubscribe();
   }, []);
 
+  // --- 2. Data Sync (Firestore) ---
   useEffect(() => {
-    localStorage.setItem('finance_transactions', JSON.stringify(transactions));
-    localStorage.setItem('finance_assets', JSON.stringify(assets));
-    localStorage.setItem('finance_liabilities', JSON.stringify(liabilities));
-  }, [transactions, assets, liabilities]);
+    if (!user) return;
+
+    // Helper to setup listener
+    const setupListener = (collectionName, setState) => {
+      const q = collection(db, 'artifacts', appId, 'users', user.uid, collectionName);
+      return onSnapshot(q, (snapshot) => {
+        const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        // Sort items (Transactions by date, Assets/Liabilities by creation if needed)
+        // Note: Firestore rule forbids complex orderBy, so we sort in JS
+        if (collectionName === 'transactions') {
+             items.sort((a,b) => new Date(b.date) - new Date(a.date));
+        } else {
+             items.sort((a,b) => b.createdAt - a.createdAt);
+        }
+        setState(items);
+      }, (error) => {
+        console.error(`Error fetching ${collectionName}:`, error);
+      });
+    };
+
+    const unsubTx = setupListener('transactions', setTransactions);
+    const unsubAssets = setupListener('assets', setAssets);
+    const unsubLiabilities = setupListener('liabilities', setLiabilities);
+
+    return () => {
+      unsubTx();
+      unsubAssets();
+      unsubLiabilities();
+    };
+  }, [user]);
 
   // --- Helpers ---
   const formatMoney = (amount) => {
@@ -159,23 +203,8 @@ export default function App() {
   const calculateTotal = (items) => items.reduce((sum, item) => sum + parseFloat(item.amount || 0), 0);
 
   // --- Chart Data Preparation ---
-  const expenseColors = [
-      '#EF4444', // Red
-      '#F59E0B', // Amber
-      '#F97316', // Orange
-      '#EC4899', // Pink
-      '#6366F1', // Indigo
-      '#64748B'  // Slate
-  ];
-
-  const incomeColors = [
-      '#10B981', // Emerald
-      '#3B82F6', // Blue
-      '#06B6D4', // Cyan
-      '#8B5CF6', // Violet
-      '#14B8A6', // Teal
-      '#64748B'  // Slate
-  ];
+  const expenseColors = ['#EF4444', '#F59E0B', '#F97316', '#EC4899', '#6366F1', '#64748B'];
+  const incomeColors = ['#10B981', '#3B82F6', '#06B6D4', '#8B5CF6', '#14B8A6', '#64748B'];
 
   const prepareChartData = (type, colors) => {
     const filtered = transactions.filter(t => t.type === type);
@@ -197,53 +226,72 @@ export default function App() {
   const incomeChartData = useMemo(() => prepareChartData('income', incomeColors), [transactions]);
 
 
-  // --- Actions ---
-  const addTransaction = (e) => {
+  // --- Actions (Updated for Firestore) ---
+  const addTransaction = async (e) => {
     e.preventDefault();
-    if (!txForm.amount || !txForm.category) return;
+    if (!txForm.amount || !txForm.category || !user) return;
     
-    const newTx = {
-      id: Date.now(),
-      ...txForm,
-      amount: parseFloat(txForm.amount)
-    };
-    
-    setTransactions([newTx, ...transactions]);
-    setTxForm({ type: txForm.type, date: new Date().toISOString().split('T')[0], amount: '', category: '', note: '' });
-  };
-
-  const deleteTransaction = (id) => {
-    setTransactions(transactions.filter(t => t.id !== id));
-  };
-
-  const addAssetLiability = (e) => {
-    e.preventDefault();
-    if (!assetForm.amount || !assetForm.name) return;
-
-    const item = {
-      id: Date.now(),
-      name: assetForm.name,
-      amount: parseFloat(assetForm.amount),
-      category: assetForm.category
-    };
-
-    if (assetForm.type === 'asset') {
-      setAssets([...assets, item]);
-    } else {
-      setLiabilities([...liabilities, item]);
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'transactions'), {
+        ...txForm,
+        amount: parseFloat(txForm.amount),
+        createdAt: Date.now()
+      });
+      setTxForm({ type: txForm.type, date: new Date().toISOString().split('T')[0], amount: '', category: '', note: '' });
+    } catch (err) {
+      console.error("Error adding transaction:", err);
     }
-    
-    setAssetForm({ ...assetForm, name: '', amount: '' });
   };
 
-  const deleteAsset = (id) => setAssets(assets.filter(a => a.id !== id));
-  const deleteLiability = (id) => setLiabilities(liabilities.filter(l => l.id !== id));
+  const deleteTransaction = async (id) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'transactions', id));
+    } catch (err) {
+      console.error("Error deleting transaction:", err);
+    }
+  };
+
+  const addAssetLiability = async (e) => {
+    e.preventDefault();
+    if (!assetForm.amount || !assetForm.name || !user) return;
+
+    const collectionName = assetForm.type === 'asset' ? 'assets' : 'liabilities';
+    try {
+       await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, collectionName), {
+        name: assetForm.name,
+        amount: parseFloat(assetForm.amount),
+        category: assetForm.category,
+        createdAt: Date.now()
+      });
+      setAssetForm({ ...assetForm, name: '', amount: '' });
+    } catch (err) {
+      console.error("Error adding asset/liability:", err);
+    }
+  };
+
+  const deleteAsset = async (id) => {
+    if (!user) return;
+    try {
+       await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'assets', id));
+    } catch (err) {
+       console.error("Error deleting asset:", err);
+    }
+  };
+
+  const deleteLiability = async (id) => {
+    if (!user) return;
+    try {
+       await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'liabilities', id));
+    } catch (err) {
+       console.error("Error deleting liability:", err);
+    }
+  };
 
   const exportToExcel = () => {
     // CSV Header
-    let csvContent = "\uFEFF"; // BOM for Excel to read Thai correctly
+    let csvContent = "\uFEFF"; // BOM
     
-    // Section 1: Summary
     const totalIncome = calculateTotal(transactions.filter(t => t.type === 'income'));
     const totalExpense = calculateTotal(transactions.filter(t => t.type === 'expense'));
     const totalAssets = calculateTotal(assets);
@@ -253,21 +301,18 @@ export default function App() {
     csvContent += `ความมั่งคั่งสุทธิ,${totalAssets - totalLiabilities}\n`;
     csvContent += `เงินคงเหลือสุทธิ,${totalIncome - totalExpense}\n\n`;
 
-    // Section 2: Assets & Liabilities
     csvContent += "=== ทรัพย์สินและหนี้สิน ===\n";
     csvContent += "ประเภท,รายการ,มูลค่า,หมวดหมู่\n";
     assets.forEach(a => csvContent += `ทรัพย์สิน,${a.name},${a.amount},${a.category}\n`);
     liabilities.forEach(l => csvContent += `หนี้สิน,${l.name},${l.amount},${l.category}\n`);
     csvContent += "\n";
 
-    // Section 3: Transactions
     csvContent += "=== รายรับรายจ่าย ===\n";
     csvContent += "วันที่,ประเภท,หมวดหมู่,จำนวนเงิน,บันทึกช่วยจำ\n";
     transactions.forEach(t => {
       csvContent += `${t.date},${t.type === 'income' ? 'รายรับ' : 'รายจ่าย'},${t.category},${t.amount},${t.note}\n`;
     });
 
-    // Download Logic
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -278,14 +323,24 @@ export default function App() {
     document.body.removeChild(link);
   };
 
-  // --- Calculations for Dashboard ---
+  // --- Calculations ---
   const totalIncome = calculateTotal(transactions.filter(t => t.type === 'income'));
   const totalExpense = calculateTotal(transactions.filter(t => t.type === 'expense'));
   const balance = totalIncome - totalExpense;
-  
   const totalAssets = calculateTotal(assets);
   const totalLiabilities = calculateTotal(liabilities);
   const netWorth = totalAssets - totalLiabilities;
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+        <div className="flex flex-col items-center gap-4">
+          <Loader2 className="animate-spin text-blue-600" size={48} />
+          <p className="text-slate-500 font-medium">กำลังเชื่อมต่อฐานข้อมูล...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
@@ -295,7 +350,12 @@ export default function App() {
           <div className="flex justify-between h-16">
             <div className="flex items-center">
               <Wallet className="h-8 w-8 text-blue-600 mr-3" />
-              <span className="font-bold text-xl text-slate-800 hidden sm:block">MyWealth Manager</span>
+              <div className="flex flex-col">
+                 <span className="font-bold text-xl text-slate-800 hidden sm:block">MyWealth Manager</span>
+                 <span className="text-xs text-emerald-600 flex items-center gap-1">
+                   <Cloud size={10} /> Online Storage
+                 </span>
+              </div>
             </div>
             <div className="flex items-center space-x-2">
                <button 
@@ -554,7 +614,7 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="bg-white divide-y divide-slate-200">
-                        {transactions.sort((a,b) => new Date(b.date) - new Date(a.date)).map((tx) => (
+                        {transactions.map((tx) => (
                           <tr key={tx.id} className="hover:bg-slate-50 transition-colors">
                             <td className="px-4 py-3 text-sm text-slate-500">{tx.date}</td>
                             <td className="px-4 py-3 text-sm text-slate-900">
